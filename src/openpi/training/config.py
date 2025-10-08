@@ -596,6 +596,18 @@ _CONFIGS = [
     ),
     # Fine-tuning actmem_bench configs.
     TrainConfig(
+        name="cfg_actmem_bench-PickCylinderByMemory-v1-pd_joint_pos-rgbd-rt",
+        model=pi0.Pi0Config(action_horizon=10, cfg=True, cond_drop_prob=0.1),
+        data=LeRobotActMemBenchDataConfig(
+            repo_id="actmem_bench-PickCylinderByMemory-v1-pd_joint_pos-rgbd-rt",
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        num_train_steps=60_000,
+    ),
+    TrainConfig(
         name="pi0_actmem_bench-PickCylinderByMemory-v1-pd_joint_pos-rgbd-rt",
         model=pi0.Pi0Config(action_horizon=10),
         data=LeRobotActMemBenchDataConfig(
@@ -675,7 +687,7 @@ _CONFIGS = [
             ),
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
-        num_train_steps=30_000,
+        num_train_steps=120_000,
     ),
     TrainConfig(
         name="pi0_libero_joint",
@@ -691,8 +703,20 @@ _CONFIGS = [
         num_train_steps=30_000,
     ),
     TrainConfig(
+        name="cfg_libero",
+        model=pi0.Pi0Config(cond_drop_prob=0.1, cfg=True),
+        data=LeRobotLiberoDataConfig(
+            repo_id="libero",
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        num_train_steps=120_000,
+    ),
+    TrainConfig(
         name="cfg_libero_joint",
-        model=pi0.Pi0Config(cond_drop_prob=0.2, cfg=True),
+        model=pi0.Pi0Config(cond_drop_prob=0.1, cfg=True),
         data=LeRobotLiberoDataConfig(
             repo_id="libero-joint",
             base_config=DataConfig(
@@ -701,7 +725,7 @@ _CONFIGS = [
             unpadded_action_dim=8,
         ),
         weight_loader=weight_loaders.PaliGemmaWeightLoader(),
-        num_train_steps=30_000,
+        num_train_steps=120_000,
         freeze_filter=pi0.Pi0Config(paligemma_variant="gemma_2b_freeze").get_freeze_filter(),
     ),
     TrainConfig(
@@ -715,7 +739,7 @@ _CONFIGS = [
             unpadded_action_dim=8,
         ),
         weight_loader=weight_loaders.PaliGemmaWeightLoader(),
-        num_train_steps=30_000,
+        num_train_steps=120_000,
         freeze_filter=pi0.Pi0Config(paligemma_variant="gemma_2b_freeze").get_freeze_filter(),
     ),
     TrainConfig(
@@ -743,6 +767,19 @@ _CONFIGS = [
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_droid/params"),
         num_train_steps=30_000,
+    ),
+    TrainConfig(
+        name="cfg_droid_libero_joint_d-0.1_120k",
+        model=pi0.Pi0Config(cond_drop_prob=0.1, cfg=True),
+        data=LeRobotLiberoDataConfig(
+            repo_id="libero-joint",
+            base_config=DataConfig(
+                prompt_from_task=True,
+            ),
+            unpadded_action_dim=8,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_droid/params"),
+        num_train_steps=120_000,
     ),
     TrainConfig(
         name="pi0_droid_libero_joint",

@@ -16,7 +16,7 @@ from openpi_client import websocket_client_policy as _websocket_client_policy
 import tqdm
 import tyro
 import pandas as pd
-from typing import Optional, Literal
+from typing import Optional, Literal, List
 
 # LIBERO_DUMMY_ACTION = [0.0] * 6 + [-1.0]
 LIBERO_ENV_RESOLUTION = 256  # resolution used to render training data
@@ -30,6 +30,7 @@ class Args:
     host: str = "0.0.0.0"
     port: int = 8000
     guidance_scale: float = 1.
+    cfg_method: Literal["cfg", "cfg_zero_star", "cfg_pp"] = "cfg"
     resize_size: Optional[int] = 224
     replan_steps: int = 5
     controller: Literal["joint_position", "default"] = "default"
@@ -40,8 +41,11 @@ class Args:
     task_suite_name: str = (
         "libero_spatial"  # Task suite. Options: libero_spatial, libero_object, libero_goal, libero_10, libero_90
     )
+    task_ids: Optional[List[int]] = None  # List of task IDs to evaluate. If None, evaluate all tasks in the suite
     num_steps_wait: int = 10  # Number of steps to wait for objects to stabilize i n sim
     num_trials_per_task: int = 50  # Number of rollouts per task
+    output_all_videos: bool = False  # Whether to output all videos or only failures
+    record_denoising_log: bool = False  # Whether to record denoising log from diffusion model
 
     #################################################################################################################
     # Utils
@@ -60,6 +64,7 @@ def eval_libero(args: Args) -> None:
     benchmark_dict = benchmark.get_benchmark_dict()
     task_suite = benchmark_dict[args.task_suite_name]()
     num_tasks_in_suite = task_suite.n_tasks
+    tasks_in_suite = list(range(num_tasks_in_suite)) if args.task_ids is None else args.task_ids
     logging.info(f"Task suite: {args.task_suite_name}")
 
     date = time.strftime("%Y-%m-%d_%H-%M-%S")
@@ -69,6 +74,9 @@ def eval_libero(args: Args) -> None:
     (result_out_path / "run_cmd.txt").write_text(run_cmd)
     video_out_path = result_out_path / "videos"
     video_out_path.mkdir(parents=True, exist_ok=True)
+    if args.record_denoising_log:
+        denoising_log_path = result_out_path / "denoising_log"
+        denoising_log_path.mkdir(parents=True, exist_ok=True)
 
     if args.task_suite_name == "libero_spatial":
         max_steps = 220  # longest training demo has 193 steps
@@ -89,7 +97,7 @@ def eval_libero(args: Args) -> None:
 
     # Start evaluation
     total_episodes, total_successes = 0, 0
-    for task_id in tqdm.tqdm(range(num_tasks_in_suite)):
+    for task_id in tqdm.tqdm(tasks_in_suite):
         # Get task
         task = task_suite.get_task(task_id)
 
@@ -116,6 +124,7 @@ def eval_libero(args: Args) -> None:
             # Setup
             t = 0
             replay_images = []
+            denoising_log = []  # Only used if args.record_denoising_log is True
 
             logging.info(f"Starting episode {task_episodes+1}...")
             st_time = time.time()
@@ -160,11 +169,15 @@ def eval_libero(args: Args) -> None:
                                 )
                             ),
                             "prompt": str(task_description),
-                            "guidance_scale": args.guidance_scale
+                            "guidance_scale": args.guidance_scale,
+                            "cfg_method": args.cfg_method,
                         }
 
                         # Query model to get action
-                        action_chunk = client.infer(element)["actions"]
+                        data = client.infer(element)
+                        action_chunk = data["actions"]
+                        if args.record_denoising_log:
+                            denoising_log.append(data["denoising_log"])
                         assert (
                             len(action_chunk) >= args.replan_steps
                         ), f"We want to replan every {args.replan_steps} steps, but policy only predicts {len(action_chunk)} steps."
@@ -193,8 +206,9 @@ def eval_libero(args: Args) -> None:
             # Save a replay video of the episode
             suffix = "success" if done else "failure"
             task_segment = task_description.replace(" ", "_")
+            output_path = video_out_path / f"rollout_{task_segment}_{suffix}.mp4" if not args.output_all_videos else video_out_path / f"rollout_{task_segment}_{episode_idx}_{suffix}.mp4"
             imageio.mimwrite(
-                video_out_path / f"rollout_{task_segment}_{suffix}.mp4",
+                output_path,
                 [np.asarray(x) for x in replay_images],
                 fps=10,
             )
@@ -207,6 +221,10 @@ def eval_libero(args: Args) -> None:
             # Save results to CSV
             df = pd.DataFrame(results)
             df.to_csv(result_out_path / "results.csv", index=False)
+            
+            if args.record_denoising_log:
+                denoising_log = np.concatenate(denoising_log, axis=0)  # (num_replans, num_diffusion_steps, action_dim)
+                np.save(denoising_log_path / f"denoising_log_{task_segment}_{episode_idx}_{suffix}.npy", denoising_log)
 
             # Log current results
             logging.info(f"Success: {done}")

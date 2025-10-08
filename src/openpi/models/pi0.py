@@ -8,6 +8,7 @@ import flax.nnx.bridge as nnx_bridge
 import jax
 import jax.numpy as jnp
 from typing_extensions import override
+from typing import Sequence, Literal
 
 from openpi.models import model as _model
 import openpi.models.gemma as _gemma
@@ -283,6 +284,64 @@ class Pi0(_model.BaseModel):
 
         return jnp.mean(jnp.square(v_t - u_t), axis=-1)
 
+    def _prepare_prefix_kv_cache(self, observation: _model.Observation):
+        """Embeds the observation prefix and prepares the KV cache for the autoregressive pass."""
+        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
+        positions = jnp.cumsum(prefix_mask, axis=1) - 1
+        _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+        return kv_cache, prefix_mask
+    
+    def _apply_cfg_guidance(self, v_cond, v_uncond, guidance_scale, time, dt, batch_size, cfg_method_idx):
+        """Applies Classifier-Free Guidance based on the selected method."""
+        
+        def _cfg_method_cfg(v_cond, v_uncond, guidance_scale, time, dt):
+            return v_uncond + guidance_scale * (v_cond - v_uncond)
+
+        def _cfg_method_cfg_zero_star(v_cond, v_uncond, guidance_scale, time, dt):
+            v_cond_flat = v_cond.reshape(batch_size, -1)
+            v_uncond_flat = v_uncond.reshape(batch_size, -1)
+            
+            dot_product = jnp.sum(v_cond_flat * v_uncond_flat, axis=1, keepdims=True)
+            squared_norm = jnp.sum(v_uncond_flat**2, axis=1, keepdims=True) + 1e-8
+            st_star = dot_product / squared_norm
+            
+            st_star = st_star[:, None, :]
+            v_t_scaled = v_uncond * st_star + guidance_scale * (v_cond - v_uncond * st_star)
+            
+            is_first_step = jnp.isclose(time, 1.0)
+            return jnp.where(is_first_step, jnp.zeros_like(v_uncond), v_t_scaled)
+        
+        def _cfg_method_cfg_pp(v_cond, v_uncond, guidance_scale, time, dt):
+            sigma = time
+            sigma_next = jnp.clip(sigma + dt, a_min=0.0)
+            v = v_uncond - (1 - sigma_next) * sigma * guidance_scale * (v_cond - v_uncond) / dt
+            return v
+        
+        return jax.lax.switch(
+            cfg_method_idx,
+            (_cfg_method_cfg, _cfg_method_cfg_zero_star, _cfg_method_cfg_pp),
+            v_cond, v_uncond, guidance_scale, time, dt
+        )
+        
+    def _predict_velocity(
+        self, observation: _model.Observation, x_t: at.Array, time: at.Array, kv_cache, prefix_mask
+    ) -> at.Array:
+        """Performs a single forward pass to predict the velocity v_t."""
+        batch_size = observation.state.shape[0]
+        suffix_tokens, suffix_mask, suffix_ar_mask = self.embed_suffix(
+            observation, x_t, jnp.broadcast_to(time, batch_size)
+        )
+        suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
+        prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
+        full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
+        positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
+
+        (_, suffix_out), _ = self.PaliGemma.llm(
+            [None, suffix_tokens], mask=full_attn_mask, positions=positions, kv_cache=kv_cache
+        )
+        return self.action_out_proj(suffix_out[:, -self.action_horizon :])
+    
     @override
     def sample_actions(
         self,
@@ -290,87 +349,55 @@ class Pi0(_model.BaseModel):
         observation: _model.Observation,
         *,
         num_steps: int | at.Int[at.Array, ""] = 10,
-        guidance_scale: float = 1.
-    ) -> _model.Actions:
+        guidance_scale: float = 1.0,
+        cfg_method_idx: int = 0
+    ) -> tuple[_model.Actions, at.Float[at.Array, "num_steps b ah ad"]]:
         observation = _model.preprocess_observation(None, observation, train=False)
-        # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
-        # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
         dt = -1.0 / num_steps
         batch_size = observation.state.shape[0]
         noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
 
-        # 1. Prepare the KV cache for the conditional prefix
-        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
-        prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
-        positions = jnp.cumsum(prefix_mask, axis=1) - 1
-        _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+        # 1. 准备条件和无条件的前缀 KV 缓存
+        cond_kv_cache, cond_prefix_mask = self._prepare_prefix_kv_cache(observation)
         
-        # 2. If CFG is enabled, prepare resources for the unconditional pass
-        null_kv_cache = None
-        null_prefix_mask = None
-        null_observation = None
+        null_kv_cache, null_prefix_mask = (None, None)
         if self.cfg:
-            # Create the null observation for unconditional generation
-            null_observation = _model.nullify_modalities(observation, nullify_images=True, nullify_state=True, nullify_prompt=True)
-            
-            # Compute the KV cache for the unconditional prefix
-            null_prefix_tokens, null_prefix_mask, null_prefix_ar_mask = self.embed_prefix(null_observation)
-            null_prefix_attn_mask = make_attn_mask(null_prefix_mask, null_prefix_ar_mask)
-            null_positions = jnp.cumsum(null_prefix_mask, axis=1) - 1
-            _, null_kv_cache = self.PaliGemma.llm([null_prefix_tokens, None], mask=null_prefix_attn_mask, positions=null_positions)
-
-        # 3. Define a unified step function for the diffusion loop
-        def step(carry):
-            x_t, time = carry
-            
-            # --- Always compute the conditional velocity (v_cond) ---
-            suffix_tokens, suffix_mask, suffix_ar_mask = self.embed_suffix(
-                observation, x_t, jnp.broadcast_to(time, batch_size)
+            null_observation = _model.nullify_modalities(
+                observation, nullify_images=True, nullify_state=True, nullify_prompt=True
             )
-            suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
-            cond_prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
-            full_attn_mask = jnp.concatenate([cond_prefix_attn_mask, suffix_attn_mask], axis=-1)
-            positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
-            
-            (prefix_out, suffix_out), _ = self.PaliGemma.llm(
-                [None, suffix_tokens], mask=full_attn_mask, positions=positions, kv_cache=kv_cache
-            )
-            assert prefix_out is None
-            v_cond = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            null_kv_cache, null_prefix_mask = self._prepare_prefix_kv_cache(null_observation)
 
-            # --- If guidance is enabled, compute unconditional velocity and apply CFG ---
+        # 2. 定义扩散循环的单步函数
+        def _step(carry):
+            x_t, time, log_array, step_idx = carry
+            x_t_expanded = jnp.expand_dims(x_t, axis=1) 
+            log_array = jax.lax.dynamic_update_slice(log_array, x_t_expanded, (0, step_idx, 0, 0))
+            
+            # 获取条件预测的 v_t
+            v_cond = self._predict_velocity(observation, x_t, time, cond_kv_cache, cond_prefix_mask)
+
+            v_t = v_cond
             if self.cfg:
-                # Compute unconditional velocity (v_uncond)
-                null_suffix_tokens, null_suffix_mask, null_suffix_ar_mask = self.embed_suffix(
-                    null_observation, x_t, jnp.broadcast_to(time, batch_size)
-                )
-                null_suffix_attn_mask = make_attn_mask(null_suffix_mask, null_suffix_ar_mask)
-                uncond_prefix_attn_mask = einops.repeat(null_prefix_mask, "b p -> b s p", s=null_suffix_tokens.shape[1])
-                null_full_attn_mask = jnp.concatenate([uncond_prefix_attn_mask, null_suffix_attn_mask], axis=-1)
-                null_positions = jnp.sum(null_prefix_mask, axis=-1)[:, None] + jnp.cumsum(null_suffix_mask, axis=-1) - 1
+                # 获取无条件预测的 v_t
+                v_uncond = self._predict_velocity(null_observation, x_t, time, null_kv_cache, null_prefix_mask)
+                # 应用 CFG 引导
+                v_t = self._apply_cfg_guidance(v_cond, v_uncond, guidance_scale, time, dt, batch_size, cfg_method_idx)
 
-                (null_prefix_out, null_suffix_out), _ = self.PaliGemma.llm(
-                    [None, null_suffix_tokens], mask=null_full_attn_mask, positions=null_positions, kv_cache=null_kv_cache
-                )
-                assert null_prefix_out is None
-                v_uncond = self.action_out_proj(null_suffix_out[:, -self.action_horizon :])
-                
-                # Combine using the CFG formula
-                v_t = v_uncond + guidance_scale * (v_cond - v_uncond)
-            else:
-                # Without guidance, the conditional velocity is the final velocity
-                v_t = v_cond
-            
-            # --- Perform the unified update step ---
-            return x_t + dt * v_t, time + dt
+            x_t_next = x_t + dt * v_t
+            return (x_t_next, time + dt, log_array, step_idx + 1)
 
-        def cond(carry):
-            x_t, time = carry
-            # robust to floating-point error
+        def _cond(carry):
+            _, time, _, _ = carry
             return time >= -dt / 2
 
-        x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
-        return x_0
+        # 3. 运行循环
+        log_array = jnp.zeros((batch_size, num_steps, *noise.shape[1:]), dtype=noise.dtype)
+        initial_carry = (noise, 1.0, log_array, 0)
+        
+        final_carry = jax.lax.while_loop(_cond, _step, initial_carry)
+        x_0, _, denoising_log, _ = final_carry
+        
+        return x_0, denoising_log
 
     @override
     def sample_actions_with_edits(

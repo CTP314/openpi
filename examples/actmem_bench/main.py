@@ -4,6 +4,7 @@ import math
 import pathlib
 import time
 import sys
+import typing
 
 import imageio
 import gymnasium as gym
@@ -21,10 +22,12 @@ class Args:
     #################################################################################################################
     # Model server parameters
     #################################################################################################################
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"
     port: int = 8000
     resize_size: int | None = 224
     replan_steps: int = 10
+    guidance_scale: float = 1.0
+    cfg_method: typing.Literal["cfg", "cfg_zero_star"] = "cfg"
 
     #################################################################################################################
     # actmem_bench environment-specific parameters
@@ -125,6 +128,8 @@ def eval_actmem(args: Args) -> None:
                                 )
                             ),
                             "prompt": str(args.task),
+                            "guidance_scale": args.guidance_scale,
+                            "cfg_method": args.cfg_method
                         }
                         
                         action_chunk = client.infer(element)["actions"]

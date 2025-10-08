@@ -44,6 +44,11 @@ class Policy(BasePolicy):
         # Make a copy since transformations may modify the inputs in place.
         sample_kwargs = self._sample_kwargs
         sample_kwargs["guidance_scale"]  = obs.pop("guidance_scale", 1.)
+        sample_kwargs["cfg_method_idx"]  = {
+            "cfg": 0,
+            "cfg_zero_star": 1,
+            "cfg_pp": 2,
+        }[obs.pop("cfg_method", "cfg")]
 
         inputs = jax.tree.map(lambda x: x, obs)
         inputs = self._input_transform(inputs)
@@ -52,11 +57,13 @@ class Policy(BasePolicy):
 
         start_time = time.monotonic()
         self._rng, sample_rng = jax.random.split(self._rng)
+        actions, denoising_log = self._sample_actions(sample_rng, _model.Observation.from_dict(inputs),  **sample_kwargs)
         outputs = {
             "state": inputs["state"],
-            "actions": self._sample_actions(sample_rng, _model.Observation.from_dict(inputs),  **sample_kwargs),
+            "actions": actions,
+            "denoising_log": denoising_log,
         }
-        # Unbatch and convert to np.ndarray.        # Unbatch and convert to np.ndarray.
+        # Unbatch and convert to np.ndarray.
         outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)
         model_time = time.monotonic() - start_time
 
