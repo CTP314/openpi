@@ -729,8 +729,8 @@ _CONFIGS = [
         freeze_filter=pi0.Pi0Config(paligemma_variant="gemma_2b_freeze").get_freeze_filter(),
     ),
     TrainConfig(
-        name="pi0_libero_joint_fs_fv",
-        model=pi0.Pi0Config(),
+        name="cfg_libero_joint_from_cfg_pretrain",
+        model=pi0.Pi0Config(cond_drop_prob=0.1, cfg=True),
         data=LeRobotLiberoDataConfig(
             repo_id="libero-joint",
             base_config=DataConfig(
@@ -738,25 +738,12 @@ _CONFIGS = [
             ),
             unpadded_action_dim=8,
         ),
-        weight_loader=weight_loaders.PaliGemmaWeightLoader(),
+        weight_loader=weight_loaders.CheckpointWeightLoader("/data/vla/openpi/checkpoints/cfg_droid_finetune/baseline/99999/params"),
         num_train_steps=120_000,
         freeze_filter=pi0.Pi0Config(paligemma_variant="gemma_2b_freeze").get_freeze_filter(),
     ),
     TrainConfig(
         name="cfg_droid_libero_joint",
-        model=pi0.Pi0Config(cond_drop_prob=0.2, cfg=True),
-        data=LeRobotLiberoDataConfig(
-            repo_id="libero-joint",
-            base_config=DataConfig(
-                prompt_from_task=True,
-            ),
-            unpadded_action_dim=8,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_droid/params"),
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="cfg_droid_libero_joint_d-0.1",
         model=pi0.Pi0Config(cond_drop_prob=0.1, cfg=True),
         data=LeRobotLiberoDataConfig(
             repo_id="libero-joint",
@@ -767,19 +754,6 @@ _CONFIGS = [
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_droid/params"),
         num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="cfg_droid_libero_joint_d-0.1_120k",
-        model=pi0.Pi0Config(cond_drop_prob=0.1, cfg=True),
-        data=LeRobotLiberoDataConfig(
-            repo_id="libero-joint",
-            base_config=DataConfig(
-                prompt_from_task=True,
-            ),
-            unpadded_action_dim=8,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_droid/params"),
-        num_train_steps=120_000,
     ),
     TrainConfig(
         name="pi0_droid_libero_joint",
@@ -807,22 +781,6 @@ _CONFIGS = [
         num_train_steps=30_000,
     ),
     TrainConfig(
-        name="pi0_libero_joint_d-i,s_h-120",
-        model=pi0.Pi0Config(action_horizon=120),
-        data=LeRobotLiberoDataConfig(
-            repo_id="libero-joint",
-            base_config=DataConfig(
-                prompt_from_task=True,
-                num_drop_last=120,
-            ),
-            unpadded_action_dim=8,
-            drop_image=True,
-            drop_state=True,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
         name="pi0_libero_joint_d-i,s_h-120_f-vlm",
         model=pi0.Pi0Config(action_horizon=120),
         data=LeRobotLiberoDataConfig(
@@ -840,33 +798,6 @@ _CONFIGS = [
         freeze_filter=pi0.Pi0Config(paligemma_variant="gemma_2b_freeze").get_freeze_filter(),
     ),
     TrainConfig(
-        name="pi0_libero_joint_d-i_h-120",
-        model=pi0.Pi0Config(action_horizon=120),
-        data=LeRobotLiberoDataConfig(
-            repo_id="libero-joint",
-            base_config=DataConfig(
-                prompt_from_task=True,
-                num_drop_last=120,
-            ),
-            unpadded_action_dim=8,
-            drop_image=True,
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
-        name="pi0_libero_from_scratch",
-        model=pi0.Pi0Config(),
-        data=LeRobotLiberoDataConfig(
-            repo_id="libero",
-            base_config=DataConfig(
-                prompt_from_task=True,
-            ),
-        ),
-        weight_loader=weight_loaders.PaliGemmaWeightLoader(),
-        num_train_steps=30_000,
-    ),
-    TrainConfig(
         name="pi0_libero_freeze_vlm",
         model=pi0.Pi0Config(paligemma_variant="gemma_2b_freeze"),
         data=LeRobotLiberoDataConfig(
@@ -876,19 +807,6 @@ _CONFIGS = [
             ),
         ),
         weight_loader=weight_loaders.PaliGemmaWeightLoader(),
-        num_train_steps=30_000,
-        freeze_filter=pi0.Pi0Config(paligemma_variant="gemma_2b_freeze").get_freeze_filter(),
-    ),
-    TrainConfig(
-        name="pi0_libero_freeze_pi0_vlm",
-        model=pi0.Pi0Config(paligemma_variant="gemma_2b_freeze"),
-        data=LeRobotLiberoDataConfig(
-            repo_id="libero",
-            base_config=DataConfig(
-                prompt_from_task=True,
-            ),
-        ),
-        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
         num_train_steps=30_000,
         freeze_filter=pi0.Pi0Config(paligemma_variant="gemma_2b_freeze").get_freeze_filter(),
     ),
@@ -1013,6 +931,51 @@ _CONFIGS = [
         ),
         num_train_steps=100_000,  # 100k steps should be sufficient, takes ~2 days on 8x H100s
         batch_size=256,
+        log_interval=100,
+        save_interval=5000,
+        keep_period=20_000,
+        num_workers=0,  # Important: RLDS DataLoader requires num_workers=0, handles multi-processing internally
+    ),
+    TrainConfig(
+        name="cfg_droid_finetune",
+        model=pi0.Pi0Config(action_horizon=10, cfg=True, cond_drop_prob=0.1),
+        data=RLDSDroidDataConfig(
+            repo_id="droid",
+            # Set this to the path to your DROID RLDS dataset (the parent directory of the `droid` directory).
+            rlds_data_dir="/data/dataset/rlds",
+            action_space=droid_rlds_dataset.DroidActionSpace.JOINT_POSITION,
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        num_train_steps=100_000,  # 100k steps should be sufficient, takes ~2 days on 8x H100s
+        batch_size=128,
+        log_interval=100,
+        save_interval=5000,
+        keep_period=20_000,
+        num_workers=0,  # Important: RLDS DataLoader requires num_workers=0, handles multi-processing internally
+    ),
+    TrainConfig(
+        name="cfg_droid_finetune_from_vlm",
+        model=pi0.Pi0Config(action_horizon=10, cfg=True, cond_drop_prob=0.1),
+        data=RLDSDroidDataConfig(
+            repo_id="droid",
+            # Set this to the path to your DROID RLDS dataset (the parent directory of the `droid` directory).
+            rlds_data_dir="/data/dataset/rlds",
+            action_space=droid_rlds_dataset.DroidActionSpace.JOINT_POSITION,
+        ),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=1_000,
+            peak_lr=5e-5,
+            decay_steps=1_000_000,
+            decay_lr=5e-5,
+        ),
+        num_train_steps=100_000,  # 100k steps should be sufficient, takes ~2 days on 8x H100s
+        batch_size=128,
         log_interval=100,
         save_interval=5000,
         keep_period=20_000,

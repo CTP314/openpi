@@ -7,14 +7,26 @@ from openpi import transforms
 from openpi.models import model as _model
 
 
-def make_libero_example() -> dict:
+def make_libero_example(is_joint_space: bool) -> dict:
     """Creates a random input example for the Libero policy."""
+    if is_joint_space:
+        state_dim = 9  # 7 joint positions + 1 gripper state
+    else:
+        state_dim = 8
     return {
-        "observation/state": np.random.rand(8),
+        "observation/state": np.random.rand(state_dim).astype(np.float32),
         "observation/image": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
         "observation/wrist_image": np.random.randint(256, size=(224, 224, 3), dtype=np.uint8),
         "prompt": "do something",
     }
+    
+def make_libero_action_example(action_horizon: int, is_joint_space: bool) -> np.ndarray:
+    """Creates a random action example for the Libero policy."""
+    if is_joint_space:
+        action_dim = 8 # 7 joint positions + 1 gripper command
+    else:
+        action_dim = 7
+    return np.random.rand(action_horizon, action_dim).astype(np.float32)
 
 
 def _parse_image(image) -> np.ndarray:
@@ -23,6 +35,8 @@ def _parse_image(image) -> np.ndarray:
         image = (255 * image).astype(np.uint8)
     if image.shape[0] == 3:
         image = einops.rearrange(image, "c h w -> h w c")
+    if len(image.shape) == 4 and image.shape[1] == 3:
+        image = einops.rearrange(image, "b c h w -> b h w c")
     return image
 
 
@@ -59,7 +73,8 @@ class LiberoInputs(transforms.DataTransformFn):
         # since the pi0-FAST action_dim = 7, which is < state_dim = 8, so pad is skipped.
         # Keep this for your own dataset, but if your dataset stores the proprioceptive input
         # in a different key than "observation/state", you should change it below.
-        state = transforms.pad_to_dim(data["observation/state"], self.action_dim) if not drop_state else np.zeros(self.action_dim)
+        unpadded_state = data["observation/state"] if not drop_state else np.zeros_like(data["observation/state"])
+        state = transforms.pad_to_dim(unpadded_state, self.action_dim)
 
         # Possibly need to parse images to uint8 (H,W,C) since LeRobot automatically
         # stores as float32 (C,H,W), gets skipped for policy inference.
@@ -89,6 +104,9 @@ class LiberoInputs(transforms.DataTransformFn):
                 "right_wrist_0_rgb": np.False_ if mask_padding else np.True_,
             },
         }
+        data.pop("observation/state")
+        data.pop("observation/image")
+        data.pop("observation/wrist_image")
 
         # Pad actions to the model action dimension. Keep this for your own dataset.
         # Actions are only available during training.
@@ -97,12 +115,18 @@ class LiberoInputs(transforms.DataTransformFn):
             # For pi0-FAST, this is a no-op (since action_dim = 7).
             actions = transforms.pad_to_dim(data["actions"], self.action_dim)
             inputs["actions"] = actions
+            data.pop("actions")
 
         # Pass the prompt (aka language instruction) to the model.
         # Keep this for your own dataset (but modify the key if the instruction is not
         # stored in "prompt"; the output dict always needs to have the key "prompt").
         if "prompt" in data:
             inputs["prompt"] = data["prompt"] if not drop_prompt else ""
+            data.pop("prompt")
+            
+        # Move any remaining keys in data to inputs.
+        for k, v in data.items():
+            inputs[k] = v
 
         return inputs
 

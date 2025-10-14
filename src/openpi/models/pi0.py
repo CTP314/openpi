@@ -347,6 +347,7 @@ class Pi0(_model.BaseModel):
         self,
         rng: at.KeyArrayLike,
         observation: _model.Observation,
+        edits: _model.Edits,
         *,
         num_steps: int | at.Int[at.Array, ""] = 10,
         guidance_scale: float = 1.0,
@@ -357,7 +358,9 @@ class Pi0(_model.BaseModel):
         batch_size = observation.state.shape[0]
         noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
 
-        # 1. 准备条件和无条件的前缀 KV 缓存
+        known_actions = edits.actions
+        inpainting_mask = edits.inpainting_mask.astype(jnp.float32)
+
         cond_kv_cache, cond_prefix_mask = self._prepare_prefix_kv_cache(observation)
         
         null_kv_cache, null_prefix_mask = (None, None)
@@ -367,23 +370,27 @@ class Pi0(_model.BaseModel):
             )
             null_kv_cache, null_prefix_mask = self._prepare_prefix_kv_cache(null_observation)
 
-        # 2. 定义扩散循环的单步函数
         def _step(carry):
             x_t, time, log_array, step_idx = carry
             x_t_expanded = jnp.expand_dims(x_t, axis=1) 
             log_array = jax.lax.dynamic_update_slice(log_array, x_t_expanded, (0, step_idx, 0, 0))
             
-            # 获取条件预测的 v_t
             v_cond = self._predict_velocity(observation, x_t, time, cond_kv_cache, cond_prefix_mask)
 
             v_t = v_cond
             if self.cfg:
-                # 获取无条件预测的 v_t
                 v_uncond = self._predict_velocity(null_observation, x_t, time, null_kv_cache, null_prefix_mask)
-                # 应用 CFG 引导
                 v_t = self._apply_cfg_guidance(v_cond, v_uncond, guidance_scale, time, dt, batch_size, cfg_method_idx)
 
             x_t_next = x_t + dt * v_t
+            
+            next_time = time + dt
+            x_t_next_known = next_time * noise + (1.0 - next_time) * known_actions
+            x_t_next = (
+                x_t_next * (1 - inpainting_mask)
+                + x_t_next_known * inpainting_mask
+            )
+            
             return (x_t_next, time + dt, log_array, step_idx + 1)
 
         def _cond(carry):
@@ -398,64 +405,3 @@ class Pi0(_model.BaseModel):
         x_0, _, denoising_log, _ = final_carry
         
         return x_0, denoising_log
-
-    @override
-    def sample_actions_with_edits(
-        self,
-        rng: at.KeyArrayLike,
-        observation: _model.Observation,
-        edits: _model.Edits,
-        *,
-        num_steps: int | at.Int[at.Array, ""] = 10,
-    ) -> _model.Actions:
-        """
-        Samples actions using an Euler integrator, with inpainting guided by `edits`.
-        """
-        observation = _model.preprocess_observation(None, observation, train=False)
-        known_actions = edits.actions
-        inpainting_mask = edits.mask.astype(jnp.float32)
-
-        dt = -1.0 / num_steps
-        batch_size = observation.state.shape[0]
-        noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
-
-        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
-        prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
-        positions = jnp.cumsum(prefix_mask, axis=1) - 1
-        _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
-
-        def step(carry):
-            x_t, time = carry
-
-            suffix_tokens, suffix_mask, suffix_ar_mask = self.embed_suffix(
-                observation, x_t, jnp.broadcast_to(time, batch_size)
-            )
-            suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
-            prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
-            full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
-            positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
-            (_, suffix_out), _ = self.PaliGemma.llm(
-                [None, suffix_tokens], mask=full_attn_mask, positions=positions, kv_cache=kv_cache
-            )
-            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
-
-            x_t_minus_dt_pred = x_t + dt * v_t
-            
-            next_time = time + dt
-            x_t_minus_dt_known = next_time * noise + (1.0 - next_time) * known_actions
-            
-            x_t_minus_dt = (
-                x_t_minus_dt_pred * (1 - inpainting_mask)
-                + x_t_minus_dt_known * inpainting_mask
-            )
-
-            return (x_t_minus_dt, next_time)
-
-        def cond(carry):
-            _, time = carry
-            return time >= -dt / 2
-
-        initial_carry = (noise, 1.0)
-        x_0, _ = jax.lax.while_loop(cond, step, initial_carry)
-        
-        return x_0

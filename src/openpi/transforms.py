@@ -253,7 +253,7 @@ class TokenizePrompt(DataTransformFn):
         tokens, token_masks = self.tokenizer.tokenize(prompt)
         
         if (null_prompt := data.pop("null_prompt", None)) is None:
-            raise ValueError("mull prompt is required")
+            raise ValueError("null prompt is required")
         
         if not isinstance(null_prompt, str):
             null_prompt = null_prompt.item()

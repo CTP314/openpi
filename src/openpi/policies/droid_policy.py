@@ -17,6 +17,10 @@ def make_droid_example() -> dict:
         "prompt": "do something",
     }
 
+def make_droid_action_example(action_horizon: int) -> np.ndarray:
+    """Creates a random action example for the Droid policy."""
+    return np.random.rand(action_horizon, 8).astype(np.float32)
+
 
 def _parse_image(image) -> np.ndarray:
     image = np.asarray(image)
@@ -36,7 +40,7 @@ class DroidInputs(transforms.DataTransformFn):
     model_type: _model.ModelType = _model.ModelType.PI0
 
     def __call__(self, data: dict) -> dict:
-        state = np.concatenate([data["observation/joint_position"], data["observation/gripper_position"]])
+        state = np.concatenate([data["observation/joint_position"], data["observation/gripper_position"]], axis=-1)
         state = transforms.pad_to_dim(state, self.action_dim)
 
         # Possibly need to parse images to uint8 (H,W,C) since LeRobot automatically
@@ -63,13 +67,23 @@ class DroidInputs(transforms.DataTransformFn):
             "image_mask": dict(zip(names, image_masks, strict=True)),
         }
 
+        data.pop("observation/exterior_image_1_left", None)
+        data.pop("observation/wrist_image_left", None)
+        data.pop("observation/joint_position", None)
+        data.pop("observation/gripper_position", None)
+        
         if "actions" in data:
-            inputs["actions"] = np.array(data["actions"])
+            actions = transforms.pad_to_dim(data["actions"], self.action_dim)
+            inputs["actions"] = actions
+        data.pop("actions", None)
 
         if "prompt" in data:
             if isinstance(data["prompt"], bytes):
                 data["prompt"] = data["prompt"].decode("utf-8")
             inputs["prompt"] = data["prompt"]
+        data.pop("prompt", None)
+
+        inputs.update(data)
 
         return inputs
 
@@ -78,4 +92,4 @@ class DroidInputs(transforms.DataTransformFn):
 class DroidOutputs(transforms.DataTransformFn):
     def __call__(self, data: dict) -> dict:
         # Only return the first 8 dims.
-        return {"actions": np.asarray(data["actions"][:, :8])}
+        return {"actions": np.asarray(data["actions"][..., :8])}
